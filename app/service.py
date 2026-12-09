@@ -1,5 +1,6 @@
 import asyncio
 import os
+import random
 import requests
 from fastapi import HTTPException, status
 from google import genai
@@ -9,6 +10,8 @@ from app.schemas import DiagnosisRequest, ChatResponse, PredictionResult
 
 # AI 레포(swu-mediskin/ai) 예측 서버 주소
 AI_SERVER_URL = os.getenv("AI_SERVER_URL", "http://3.37.47.74:8080/predict")
+# AI 서버를 띄울 수 없을 때 시연용 목 결과를 사용 (기본: 사용). 실제 AI 서버를 쓰려면 .env에 AI_MOCK=false
+AI_MOCK = os.getenv("AI_MOCK", "true").strip().lower() in ("1", "true", "yes")
 
 # AI 서버 class_names 순서와 동일해야 함 (['NEV', 'BCC', 'SCC', 'MEL'])
 AI_CLASS_NAMES = ["NEV", "BCC", "SCC", "MEL"]
@@ -154,6 +157,19 @@ def _to_ai_bool(value) -> str:
     return "true" if value else "false"
 
 
+def mock_ai_result() -> dict:
+    """AI 서버와 같은 형식의 목 결과. 항상 NEV(점)이 1위, 확률은 랜덤"""
+    nev = random.uniform(0.80, 0.97)
+    rest = [random.random() for _ in AI_CLASS_NAMES[1:]]
+    total = sum(rest)
+    probs = [nev] + [(1 - nev) * r / total for r in rest]
+    return {
+        "prediction": "NEV",
+        "confidence": round(nev, 4),
+        "all_probabilities": [round(p, 4) for p in probs],
+    }
+
+
 def _call_ai_server(file_path: str, data: dict) -> dict:
     with open(file_path, "rb") as f:
         response = requests.post(
@@ -179,13 +195,16 @@ async def predict_via_ai_server(file_path: str, extracted: ExtractedMedicalData)
         "drink": _to_ai_bool(extracted.drink),
     }
 
-    try:
-        result = await asyncio.to_thread(_call_ai_server, file_path, data)
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"AI 서버 예측 호출에 실패했습니다: {e}",
-        )
+    if AI_MOCK:
+        result = mock_ai_result()
+    else:
+        try:
+            result = await asyncio.to_thread(_call_ai_server, file_path, data)
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"AI 서버 예측 호출에 실패했습니다: {e}",
+            )
 
     code = result["prediction"]
     return PredictionResult(

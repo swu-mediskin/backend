@@ -30,6 +30,8 @@ from app.service import (
     predict_via_ai_server,
     format_prediction_message,
     AI_SERVER_URL,
+    AI_MOCK,
+    mock_ai_result,
 )
 from .schemas import DiagnosisRequest, ChatResponse, DiagnosisResponse
 
@@ -504,14 +506,17 @@ async def upload_skin_and_diagnose(
 
     # AI 서버 호출 및 결과 받기
     try:
-        with open(file_path, "rb") as f:
-            response = requests.post(
-                AI_SERVER_URL, 
-                data=ai_meta_data, 
-                files={"file": (filename, f, file.content_type)}
-            )
-        
-        ai_result = response.json()
+        if AI_MOCK:
+            ai_result = mock_ai_result()
+        else:
+            with open(file_path, "rb") as f:
+                response = requests.post(
+                    AI_SERVER_URL,
+                    data=ai_meta_data,
+                    files={"file": (filename, f, file.content_type)},
+                    timeout=60,
+                )
+            ai_result = response.json()
         
         # DB에 분석 결과 업데이트
         new_diagnosis.result_class = ai_result.get("prediction")
