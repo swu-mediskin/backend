@@ -2,9 +2,12 @@ import asyncio
 import logging
 import os
 import random
+from functools import lru_cache
+from pathlib import Path
 from typing import Optional
 
 import requests
+from PIL import Image, ImageOps
 from fastapi import HTTPException, status
 from google import genai
 from google.genai import types
@@ -165,8 +168,74 @@ def _to_ai_bool(value) -> str:
     return "true" if value else "false"
 
 
-def mock_ai_result() -> dict:
-    """AI 서버와 같은 형식의 목 결과. 항상 NEV(점)이 1위, 확률은 랜덤"""
+# 시연용 샘플 사진: 이 사진들이 업로드되면 목 결과로 해당 클래스를 돌려줌
+# 확률 순서는 AI_CLASS_NAMES와 같음 (NEV, BCC, SCC, MEL)
+MOCK_DATA_DIR = Path(__file__).resolve().parent.parent / "mock_data"
+MOCK_SAMPLES = {
+    "nev.PNG": ("NEV", [0.874, 0.052, 0.031, 0.043]),
+    "bcc.PNG": ("BCC", [0.071, 0.836, 0.062, 0.031]),
+    "scc.PNG": ("SCC", [0.038, 0.079, 0.852, 0.031]),
+    "mel.PNG": ("MEL", [0.118, 0.024, 0.041, 0.817]),
+}
+# 이미지 유사도 해시(dHash 64비트)의 허용 차이. 프론트가 사진을 압축·리사이즈해도 같은 사진으로 인식
+SAMPLE_MATCH_THRESHOLD = 10
+
+
+def _dhash(path) -> Optional[int]:
+    """이미지 유사도 해시(difference hash). 크기·화질이 달라도 같은 사진이면 값이 거의 같음"""
+    try:
+        with Image.open(path) as img:
+            img = ImageOps.exif_transpose(img).convert("L").resize((9, 8), Image.LANCZOS)
+            px = list(img.getdata())
+    except Exception:
+        return None
+    bits = 0
+    for row in range(8):
+        for col in range(8):
+            bits = (bits << 1) | int(px[row * 9 + col] > px[row * 9 + col + 1])
+    return bits
+
+
+@lru_cache(maxsize=1)
+def _sample_hashes() -> tuple:
+    hashes = []
+    for name, (code, probs) in MOCK_SAMPLES.items():
+        h = _dhash(MOCK_DATA_DIR / name)
+        if h is None:
+            logger.warning("시연용 샘플 사진을 읽을 수 없습니다: %s", MOCK_DATA_DIR / name)
+            continue
+        hashes.append((h, code, probs))
+    return tuple(hashes)
+
+
+def _match_sample(file_path: Optional[str]) -> Optional[tuple]:
+    """업로드한 사진이 시연용 샘플 중 하나면 (클래스, 확률)을, 아니면 None"""
+    if not file_path:
+        return None
+    h = _dhash(file_path)
+    if h is None:
+        return None
+    best = min(_sample_hashes(), key=lambda s: bin(h ^ s[0]).count("1"), default=None)
+    if best and bin(h ^ best[0]).count("1") <= SAMPLE_MATCH_THRESHOLD:
+        return best[1], best[2]
+    return None
+
+
+def mock_ai_result(file_path: Optional[str] = None) -> dict:
+    """
+    AI 서버와 같은 형식의 목 결과
+    - 시연용 샘플 사진(mock_data/) → 그 사진의 클래스와 고정 확률
+    - 그 외 사진 → 항상 NEV(점)이 1위, 확률은 랜덤
+    """
+    sample = _match_sample(file_path)
+    if sample:
+        code, probs = sample
+        return {
+            "prediction": code,
+            "confidence": probs[AI_CLASS_NAMES.index(code)],
+            "all_probabilities": list(probs),
+        }
+
     nev = random.uniform(0.80, 0.97)
     rest = [random.random() for _ in AI_CLASS_NAMES[1:]]
     total = sum(rest)
@@ -203,13 +272,13 @@ def request_ai_prediction(file_path: str, data: dict, content_type: Optional[str
     - AI_MOCK=false → AI 서버 호출, 실패(꺼짐·타임아웃·에러 응답·형식 오류)하면 목 결과로 fallback
     """
     if AI_MOCK:
-        return {**mock_ai_result(), "is_mock": True}
+        return {**mock_ai_result(file_path), "is_mock": True}
 
     try:
         return {**_call_ai_server(file_path, data, content_type), "is_mock": False}
     except Exception as e:
         logger.warning("AI 서버 호출 실패 → 목 결과로 대체합니다: %s", e)
-        return {**mock_ai_result(), "is_mock": True}
+        return {**mock_ai_result(file_path), "is_mock": True}
 
 
 async def predict_via_ai_server(file_path: str, extracted: ExtractedMedicalData) -> PredictionResult:
