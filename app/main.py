@@ -131,15 +131,13 @@ async def generic_exception_handler(request: Request, exc: Exception):
     )
 
 # 회원가입
-@app.post("/signup", response_model=schemas.UserCreate)
+@app.post("/signup", response_model=schemas.UserResponse)
 def signup(user: schemas.UserCreate, db: Session = Depends(get_db)):
     # 이메일 중복 확인
     db_user = db.query(models.User).filter(models.User.email == user.email).first()
     if db_user:
         raise HTTPException(status_code=400, detail="이미 가입된 이메일입니다.")
     
-    print(f"DEBUG: incoming password is -> {user.password}")
-
     # 비밀번호 해싱
     hashed_pwd = utils.hash_password(user.password)
 
@@ -195,17 +193,53 @@ def withdraw_user(
     현재 로그인된 사용자를 탈퇴 처리합니다.
     """
 
-    # 삭제 진행
+    # 사용자를 참조하는 데이터를 외래키 순서대로 먼저 삭제
+    # (분석 결과 → 메타데이터 → 진단 → 이미지 → 사용자)
+    user_id = current_user.id
+    diagnosis_ids = [
+        d.id for d in db.query(models.Diagnosis.id).filter(models.Diagnosis.user_id == user_id)
+    ]
+    file_paths = [
+        p for (p,) in db.query(models.Diagnosis.image_path).filter(models.Diagnosis.user_id == user_id)
+    ] + [
+        p for (p,) in db.query(models.SkinImage.file_path).filter(models.SkinImage.user_id == user_id)
+    ]
+
     try:
+        if diagnosis_ids:
+            db.query(models.AIAnalysisResult).filter(
+                models.AIAnalysisResult.diagnosis_id.in_(diagnosis_ids)
+            ).delete(synchronize_session=False)
+            db.query(models.UserMetadata).filter(
+                models.UserMetadata.diagnosis_id.in_(diagnosis_ids)
+            ).delete(synchronize_session=False)
+        db.query(models.UserMetadata).filter(
+            models.UserMetadata.user_id == user_id
+        ).delete(synchronize_session=False)
+        db.query(models.Diagnosis).filter(
+            models.Diagnosis.user_id == user_id
+        ).delete(synchronize_session=False)
+        db.query(models.SkinImage).filter(
+            models.SkinImage.user_id == user_id
+        ).delete(synchronize_session=False)
         db.delete(current_user)
         db.commit()
-    except Exception as e:
+    except Exception:
         db.rollback()
+        logger.exception("회원 탈퇴 처리 중 오류 발생 (user_id=%s)", user_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="탈퇴 처리 중 오류가 발생했습니다."
         )
-    
+
+    # DB 삭제가 끝난 뒤 업로드된 피부 사진 파일도 정리 (실패해도 탈퇴는 완료)
+    for path in set(filter(None, file_paths)):
+        try:
+            if os.path.abspath(path).startswith(os.path.abspath(UPLOAD_DIR) + os.sep):
+                os.remove(path)
+        except OSError:
+            logger.warning("업로드 파일 삭제 실패: %s", path)
+
     return None
 
 # 내 정보 조회
