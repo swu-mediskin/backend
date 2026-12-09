@@ -29,9 +29,7 @@ from app.service import (
     chat_via_gemini,
     predict_via_ai_server,
     format_prediction_message,
-    AI_SERVER_URL,
-    AI_MOCK,
-    mock_ai_result,
+    request_ai_prediction,
 )
 from .schemas import DiagnosisRequest, ChatResponse, DiagnosisResponse
 from .chat.api import router as chat_router
@@ -542,20 +540,10 @@ async def upload_skin_and_diagnose(
         "diameter_2": str(diameter_2)
     }
 
-    # AI 서버 호출 및 결과 받기
+    # AI 서버 호출 및 결과 받기 (AI_MOCK이거나 호출이 실패하면 목 결과, is_mock으로 구분)
     try:
-        if AI_MOCK:
-            ai_result = mock_ai_result()
-        else:
-            with open(file_path, "rb") as f:
-                response = requests.post(
-                    AI_SERVER_URL,
-                    data=ai_meta_data,
-                    files={"file": (filename, f, file.content_type)},
-                    timeout=60,
-                )
-            ai_result = response.json()
-        
+        ai_result = request_ai_prediction(file_path, ai_meta_data, file.content_type)
+
         # DB에 분석 결과 업데이트
         new_diagnosis.result_class = ai_result.get("prediction")
         new_diagnosis.result_prob = ai_result.get("confidence")

@@ -129,6 +129,7 @@ class PredictionResult(BaseModel):
     prediction_name: str = Field(..., description="예측 클래스 한국어 이름")
     confidence: float = Field(..., description="예측 확률 (0~1)")
     all_probabilities: Dict[str, float] = Field(..., description="클래스별 확률 (0~1)")
+    is_mock: bool = Field(False, description="AI 서버 대신 목 결과를 쓴 경우 true (AI_MOCK 모드 또는 AI 서버 호출 실패)")
 
 # /api/diagnose 응답 (Gemini 응답 + 종료 시점의 AI 예측 결과)
 class DiagnosisResponse(ChatResponse):

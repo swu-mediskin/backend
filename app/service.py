@@ -1,6 +1,9 @@
 import asyncio
+import logging
 import os
 import random
+from typing import Optional
+
 import requests
 from fastapi import HTTPException, status
 from google import genai
@@ -10,8 +13,13 @@ from app.schemas import DiagnosisRequest, ChatResponse, PredictionResult
 
 # AI 레포(swu-mediskin/ai) 예측 서버 주소
 AI_SERVER_URL = os.getenv("AI_SERVER_URL", "http://3.37.47.74:8080/predict")
-# AI 서버를 띄울 수 없을 때 시연용 목 결과를 사용 (기본: 사용). 실제 AI 서버를 쓰려면 .env에 AI_MOCK=false
+# AI_MOCK=true(기본): AI 서버를 호출하지 않고 바로 목 결과 사용 (AI 서버를 띄울 수 없을 때)
+# AI_MOCK=false: 실제 AI 서버 호출. 호출이 실패하면 에러 대신 목 결과로 대체(fallback)
 AI_MOCK = os.getenv("AI_MOCK", "true").strip().lower() in ("1", "true", "yes")
+# (연결 대기, 응답 대기) 초. 서버가 꺼져 있으면 연결 단계에서 빨리 포기하고 fallback
+AI_SERVER_TIMEOUT = (3, 30)
+
+logger = logging.getLogger("uvicorn.error")
 
 # AI 서버 class_names 순서와 동일해야 함 (['NEV', 'BCC', 'SCC', 'MEL'])
 AI_CLASS_NAMES = ["NEV", "BCC", "SCC", "MEL"]
@@ -170,16 +178,38 @@ def mock_ai_result() -> dict:
     }
 
 
-def _call_ai_server(file_path: str, data: dict) -> dict:
+def _call_ai_server(file_path: str, data: dict, content_type: Optional[str] = None) -> dict:
     with open(file_path, "rb") as f:
+        file_field = (os.path.basename(file_path), f, content_type) if content_type else (os.path.basename(file_path), f)
         response = requests.post(
             AI_SERVER_URL,
             data=data,
-            files={"file": (os.path.basename(file_path), f)},
-            timeout=60,
+            files={"file": file_field},
+            timeout=AI_SERVER_TIMEOUT,
         )
     response.raise_for_status()
-    return response.json()
+    result = response.json()
+
+    # 응답 형식이 깨져 있으면 실패로 보고 fallback
+    if result.get("prediction") not in AI_CLASS_NAMES or not isinstance(result.get("confidence"), (int, float)):
+        raise ValueError(f"AI 서버 응답 형식이 올바르지 않습니다: {str(result)[:200]}")
+    return result
+
+
+def request_ai_prediction(file_path: str, data: dict, content_type: Optional[str] = None) -> dict:
+    """
+    AI 예측 결과를 AI 서버 응답 형식(dict)으로 돌려줌. 결과에 is_mock(목 결과 여부)이 추가됨
+    - AI_MOCK=true  → 목 결과
+    - AI_MOCK=false → AI 서버 호출, 실패(꺼짐·타임아웃·에러 응답·형식 오류)하면 목 결과로 fallback
+    """
+    if AI_MOCK:
+        return {**mock_ai_result(), "is_mock": True}
+
+    try:
+        return {**_call_ai_server(file_path, data, content_type), "is_mock": False}
+    except Exception as e:
+        logger.warning("AI 서버 호출 실패 → 목 결과로 대체합니다: %s", e)
+        return {**mock_ai_result(), "is_mock": True}
 
 
 async def predict_via_ai_server(file_path: str, extracted: ExtractedMedicalData) -> PredictionResult:
@@ -195,16 +225,7 @@ async def predict_via_ai_server(file_path: str, extracted: ExtractedMedicalData)
         "drink": _to_ai_bool(extracted.drink),
     }
 
-    if AI_MOCK:
-        result = mock_ai_result()
-    else:
-        try:
-            result = await asyncio.to_thread(_call_ai_server, file_path, data)
-        except Exception as e:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"AI 서버 예측 호출에 실패했습니다: {e}",
-            )
+    result = await asyncio.to_thread(request_ai_prediction, file_path, data)
 
     code = result["prediction"]
     return PredictionResult(
@@ -212,6 +233,7 @@ async def predict_via_ai_server(file_path: str, extracted: ExtractedMedicalData)
         prediction_name=AI_CLASS_NAMES_KO.get(code, code),
         confidence=result["confidence"],
         all_probabilities=dict(zip(AI_CLASS_NAMES, result.get("all_probabilities", []))),
+        is_mock=result["is_mock"],
     )
 
 
