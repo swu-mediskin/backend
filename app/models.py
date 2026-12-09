@@ -64,7 +64,8 @@ class UserMetadata(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     diagnosis_id = Column(Integer, ForeignKey("diagnoses.id"), nullable=True)
-    
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+
     smoke = Column(Boolean)
     drink = Column(Boolean)
     age = Column(Integer)

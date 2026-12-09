@@ -30,6 +30,8 @@ from app.service import (
     predict_via_ai_server,
     format_prediction_message,
     AI_SERVER_URL,
+    AI_MOCK,
+    mock_ai_result,
 )
 from .schemas import DiagnosisRequest, ChatResponse, DiagnosisResponse
 from .chat.api import router as chat_router
@@ -54,6 +56,15 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 
 # 서버 시작 시 테이블 생성
 models.Base.metadata.create_all(bind=engine)
+
+# 기존 DB 마이그레이션: user_metadata.user_id 컬럼이 없으면 추가
+# (create_all은 이미 있는 테이블에 컬럼을 추가하지 않음)
+from sqlalchemy import inspect, text
+if "user_id" not in [c["name"] for c in inspect(engine).get_columns("user_metadata")]:
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE user_metadata ADD COLUMN user_id INT NULL, ADD INDEX ix_user_metadata_user_id (user_id), ADD FOREIGN KEY (user_id) REFERENCES users(id)"))
+        # 진단에 연결된 메타데이터는 진단 주인으로 채움. 기본 정보 행은 주인을 알 수 없어 비워 둠(재등록 필요)
+        conn.execute(text("UPDATE user_metadata um JOIN diagnoses d ON um.diagnosis_id = d.id SET um.user_id = d.user_id"))
 
 # 로깅 설정
 logger = logging.getLogger("uvicorn.error")
@@ -247,7 +258,7 @@ async def save_basic_metadata(
 
     existing_metadata = db.query(models.UserMetadata).filter(
         models.UserMetadata.diagnosis_id == None, 
-        models.UserMetadata.gender == current_user.gender
+        models.UserMetadata.user_id == current_user.id
     ).first()
     
     if existing_metadata:
@@ -262,6 +273,7 @@ async def save_basic_metadata(
         # 없다면 새로 한 줄 생성
         new_metadata = models.UserMetadata(
             diagnosis_id=None,
+            user_id=current_user.id,
             age=calculated_age,  
             gender=getattr(current_user, "gender", "MALE"),
             region="FACE",
@@ -291,7 +303,7 @@ async def get_basic_metadata(
 ):
     existing_metadata = db.query(models.UserMetadata).filter(
         models.UserMetadata.diagnosis_id == None, 
-        models.UserMetadata.gender == current_user.gender
+        models.UserMetadata.user_id == current_user.id
     ).first()
     
     if not existing_metadata:
@@ -330,7 +342,7 @@ async def update_basic_metadata(
     # 수정할 기존 기본 정보 찾기
     existing_metadata = db.query(models.UserMetadata).filter(
         models.UserMetadata.diagnosis_id == None, 
-        models.UserMetadata.gender == current_user.gender
+        models.UserMetadata.user_id == current_user.id
     ).first()
     
     # 만약 기초 정보가 아예 없다면 에러 반환
@@ -444,7 +456,7 @@ async def upload_skin_and_diagnose(
 
     user_basic_info = db.query(models.UserMetadata).filter(
         models.UserMetadata.diagnosis_id == None,
-        models.UserMetadata.gender == current_user.gender  
+        models.UserMetadata.user_id == current_user.id  
     ).order_by(models.UserMetadata.id.desc()).first()
 
     smoke = user_basic_info.smoke if user_basic_info else False
@@ -457,6 +469,7 @@ async def upload_skin_and_diagnose(
     # 사용자 메타데이터 저장 (UserMetadata 테이블)
     new_metadata = models.UserMetadata(
         diagnosis_id=new_diagnosis.id,
+        user_id=current_user.id,
         age=age, 
         gender=getattr(current_user, "gender", "MALE"), 
         region=region, 
@@ -497,14 +510,17 @@ async def upload_skin_and_diagnose(
 
     # AI 서버 호출 및 결과 받기
     try:
-        with open(file_path, "rb") as f:
-            response = requests.post(
-                AI_SERVER_URL, 
-                data=ai_meta_data, 
-                files={"file": (filename, f, file.content_type)}
-            )
-        
-        ai_result = response.json()
+        if AI_MOCK:
+            ai_result = mock_ai_result()
+        else:
+            with open(file_path, "rb") as f:
+                response = requests.post(
+                    AI_SERVER_URL,
+                    data=ai_meta_data,
+                    files={"file": (filename, f, file.content_type)},
+                    timeout=60,
+                )
+            ai_result = response.json()
         
         # DB에 분석 결과 업데이트
         new_diagnosis.result_class = ai_result.get("prediction")
